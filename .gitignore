@@ -149,6 +149,9 @@ activemq-data/
 # SageMath parsed files
 *.sage.py
 
+# Local grading output
+graded/
+
 # Environments
 .env
 .envrc

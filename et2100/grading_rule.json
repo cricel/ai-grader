@@ -1,0 +1,9 @@
+{
+    "general_fule": "unless its is true or false or multiple choice, when grading the exam, no need to be super strict on the answers, as long as the student has a good understanding of the material, and the answer is not too far off from the correct answer, give them the points",
+    "1": "true or false: 2 points for each sub question",
+    "2": "multiple choice: 2 points for each sub question, if all correct, 2 points, if not all correct, 1 points, if all wrong, 0 points",
+    "3": "each sub question is 3 points, if their code is correct or almost correct,3 points, if right direction, but not complete or wrong in the end, 2 points, otherwise, 1 point as long as they have tried",
+    "4": "if their code is correct or almost correct, 6 points, if right direction, but not complete or wrong in the end, 5-3 points base on the completeness and correctness, otherwise, 2 point as long as they have tried",
+    "5": "each sub question is 3 points, if their code is correct or almost correct,3 points, if right direction, but not complete or wrong in the end, 2 points, otherwise, 1 point as long as they have tried",
+    "6": "go easy on this question, if their code is correct or almost correct, 10 points, if right direction, but not complete or wrong in the end, 9-4 points base on the completeness and correctness, otherwise, 4 point as long as they have tried"
+}

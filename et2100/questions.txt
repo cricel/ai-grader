@@ -1,0 +1,185 @@
+ET2100: Engineering Programming
+Fall 2026
+Ohio University
+
+Final Examination
+120 minutes
+
+The exam contains 10 pages including this cover page.
+
+● This exam is closed book; laptops and textbooks are not permitted.
+● You may bring the 1 page cheat sheet (front and back, handwritten)
+● In all cases, and especially if you’re stuck or unsure of your answers, explain your work, including showing your calculations and derivations! We’ll give partial credit for good explanations of what you were trying to do.
+● Write your answers on the blank page provided at the end.
+
+
+Student Name:
+
+Student Email:                     @ohio.edu
+
+Total Grade: 55 /
+
+1. [12 pts] True or False
+
+1.1. The body of an if statement inside a for loop may never execute, even if the loop runs.
+1.2. A function that reaches its end without a return statement returns None.
+1.3. The expression "red,blue".split(",") produces a list of two strings.
+1.4. A dictionary can contain two separate entries with exactly the same key.
+1.5. A subclass can define a method with the same name as a method in its parent class.
+1.6. Writing new data to a Python list automatically updates a JSON file from which the list was originally loaded.
+
+2. [12 pts] Select ALL correct answers
+
+2.1. Consider the following code, Which statements are correct?
+def fee(hours):
+    if hours <= 2:
+        return 5
+    return 5 + (hours - 2) * 3
+a. fee(0) returns 5.
+b. fee(2) returns 11.
+c. fee(4) returns 11.
+d. fee(3) returns 8.
+
+2.2. Consider the following code, Which statements are correct?
+entry = "  A12:ready  "
+parts = entry.strip().split(":")
+a. parts[0] == "A12"
+b. parts[1].upper() == "READY"
+c. len(parts) == 9
+d. "ready" in entry
+
+2.3. Consider the following code, Which statements are correct?
+records = {"A": (2, 5), "B": (1, 7)}
+a. records["A"][1] == 5
+b. len(records) == 4
+c. "B" in records
+d. records["B"][0] + records["A"][0] == 3
+
+2.4. A file is opened as follows. Which statements are correct?
+with open("log.txt", "r") as f:
+    first = f.readline()
+    second = f.readline()
+a. If the file has two lines, first and second contain those lines in order.
+b. Both calls always return the first line.
+c. The file is automatically closed when the with block ends.
+d. Opening with "r" erases existing file contents.
+
+2.5. Consider the following code, Which statements are correct?
+class Ticket:
+    def __init__(self, price):
+        self.price = price
+    def cost(self):
+        return self.price
+
+class StudentTicket(Ticket):
+    def cost(self):
+        return self.price / 2
+
+tickets = [Ticket(20), StudentTicket(20)]
+a. Both objects have a price attribute equal to 20.
+b. tickets[1].cost() returns 20.
+c. tickets[0].cost() + tickets[1].cost() returns 30.
+d. Changing tickets[0].price automatically changes tickets[1].price.
+
+2.6. Assume tools.py defines a function named format_name(name). Which statements are correct? Assume each option is executed independently in a fresh program with no other imports or definitions.
+a. from tools import format_name allows format_name("Lee").
+b. import tools as t allows t.format_name("Lee").
+c. import tools as t allows tools.format_name("Lee").
+d. from tools import format_name automatically defines tools.
+
+3. [9 pts] Code Reading and Problem Solving
+
+3.1. Write a Python program using loops to print the following hollow rectangle. Assume width = 6 and height = 4.
+
+******
+*    *
+*    *
+******
+
+3.2. Given three integer variables a, b, and c, write a program that prints the three numbers from largest to smallest. You must use conditional statements. Do not use sort() or sorted().
+
+Example Output:
+Input:  a = 4, b = 9, c = 2
+Output: 9 4 2
+
+3.3. Given the following list, finding Duplicates:
+
+numbers = [3, 5, 3, 7, 5, 9]
+
+4. [6 pts] A file named events.txt contains one event per line. Each line contains an event type and a message separated by a colon. Assume every line is valid, the file exists, and messages contain no additional colons.
+
+INFO: System started
+ERROR: Motor disconnected
+INFO: Motor restarted
+ERROR: Sensor unavailable
+WARNING: Battery low
+
+Write a function find_events(filename, event_type) that reads the file and returns a list containing only the messages that match event_type (case-sensitive). Remove extra whitespace from the event type and each message. If there are no matches, return an empty list.
+
+In the main program, ask the user to enter an event type, call the function using events.txt, and print each matching message. If the returned list is empty, print "No matching events" instead.
+
+Example Output: if the user enters ERROR, the program should print:
+Motor disconnected
+Sensor unavailable
+
+
+5. [6 pts] The following class is already provided. Do not rewrite it.
+
+class Device:
+    def __init__(self, name, power):
+        self.name = name
+        self.power = power
+
+    def energy(self, hours):
+        return self.power * hours
+
+5.1. Create a subclass named SmartDevice that inherits the constructor from Device and overrides energy(hours). A SmartDevice uses only 80% of the energy of a regular Device with the same power and hours. Return the calculated energy.
+5.2. Create a regular Device named "Fan" with power 100 and a SmartDevice named "Light" with power 50. Store both objects in a list. Use a loop to print the name and energy usage of each device for 3 hours, and print the combined energy usage. Assume the provided class and your subclass are in the same file.
+
+6. [10 pts] Suppose you are asked to develop a simplified, terminal based Facebook application in Python. Your application should support the following features:
+
+Create an account and log in.
+Search for other users and add them as friends.
+Create and publish posts.
+View posts created by other users.
+Like other users' posts.
+
+How would you design and implement this application? Write actual, functional Python code rather than pseudocode or a conceptual explanation. This is an extensive programming question. Do your best to implement as many features as possible. Partial credit will be awarded based on your implementation, program logic, and functionality.
+
+Extra Pages
+Write the question number(s) you are answering on this page, then continue your solution below.
+
+
+1.1
+1.2
+1.3
+1.4
+1.5
+1.6
+
+
+
+
+
+
+
+
+2.1
+2.2
+2.3
+2.4
+2.5
+2.6
+
+
+
+
+
+
+
+Extra Pages
+Write the question number(s) you are answering on this page, then continue your solution below.
+Extra Pages
+Write the question number(s) you are answering on this page, then continue your solution below.
+Extra Pages
+Write the question number(s) you are answering on this page, then continue your solution below.
