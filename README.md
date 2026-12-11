@@ -11,23 +11,25 @@ uv sync
 When the exam Word document changes, convert it to text once:
 
 ```powershell
-.\.venv\Scripts\python.exe convert_docx.py et2100
+.\.venv\Scripts\python.exe convert_docx.py courses\et2100
 ```
 
-That writes `et2100/questions.txt`. Grading reads that text file.
-
-The default backend is Ollama in WSL, using `qwen3.8:27b` at `http://127.0.0.1:11434`.
-
-To use DeepSeek instead, set `DEEPSEEK_API_KEY` in `.env` and pass `--backend deepseek`.
+That writes `courses/et2100/questions.txt`. Grading reads that text file.
 
 ## Grade with the camera
 
 ```powershell
-.\.venv\Scripts\python.exe grader.py --exam et2100
-.\.venv\Scripts\python.exe grader.py --exam et2100 --backend deepseek
+.\.venv\Scripts\python.exe grader.py
 ```
 
-Class-specific files live in the exam folder. For `et2100`, that includes `questions.txt`, `grading_rule.json`, `quick_check.json`, `exam.json`, `grade_prompt.txt`, `name_prompt.txt`, and `reference_solutions.txt`. Use `--exam` with another class folder that contains the same files.
+A startup window asks for:
+
+- Backend: choose `ollama` or `deepseek` from the dropdown
+- Course: choose a folder from `courses`, such as `et2100`
+
+The default backend is Ollama in WSL, using `qwen3.8:27b` at `http://127.0.0.1:11434`. To use DeepSeek, set `DEEPSEEK_API_KEY` in `.env` and choose `deepseek` in the dropdown.
+
+Class-specific files live under `courses/<course>/`. For `et2100`, that includes `questions.txt`, `grading_rule.json`, `quick_check.json`, `exam.json`, `grade_prompt.txt`, `name_prompt.txt`, and `reference_solutions.txt`.
 
 - `p` captures the current page.
 - The first photo should be the cover with the student name. That photo is sent to the model immediately, and the script waits for the name.
@@ -43,7 +45,7 @@ Question text is loaded from the exam folder. Answers listed in `quick_check.jso
 Put one student's pages in a folder, cover first, then run:
 
 ```powershell
-.\.venv\Scripts\python.exe grader.py --from-folder path\to\pages
+.\.venv\Scripts\python.exe grader.py --exam courses\et2100 --from-folder path\to\pages
 ```
 
 Use `--camera 1` if the default camera is not the one you want.

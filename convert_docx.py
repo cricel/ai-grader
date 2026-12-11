@@ -130,8 +130,8 @@ def main() -> None:
     parser.add_argument(
         "source",
         nargs="?",
-        default=str(ROOT / "et2100"),
-        help="Exam folder or .docx file. Defaults to et2100.",
+        default=str(ROOT / "courses" / "et2100"),
+        help="Exam folder or .docx file. Defaults to courses/et2100.",
     )
     parser.add_argument("-o", "--output", type=Path, help="Output text file when source is a .docx file.")
     args = parser.parse_args()

@@ -22,7 +22,8 @@ from openai import OpenAI
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_EXAM = ROOT / "et2100"
+COURSES_ROOT = ROOT / "courses"
+DEFAULT_EXAM = COURSES_ROOT / "et2100"
 OUTPUT_ROOT = ROOT / "graded"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 CAPTURE_WIDTH = 1920
@@ -934,15 +935,151 @@ def capture_loop(args, grader: VisionGrader, exam_dir: Path, output_root: Path) 
         cv2.destroyAllWindows()
 
 
+def resolve_course_dir(course: str | Path) -> Path:
+    path = Path(course)
+    if path.is_absolute():
+        return resolve_exam_dir(path)
+    under_courses = resolve_exam_dir(COURSES_ROOT / path)
+    if under_courses.exists():
+        return under_courses
+    return resolve_exam_dir(ROOT / path)
+
+
+def available_exam_folders() -> list[str]:
+    names = []
+    if not COURSES_ROOT.exists():
+        return names
+    for path in sorted(COURSES_ROOT.iterdir(), key=lambda item: item.name.lower()):
+        if not path.is_dir() or path.name.startswith("."):
+            continue
+        if (path / "grading_rule.json").exists() and (path / "questions.txt").exists():
+            names.append(path.name)
+        elif path.is_dir():
+            names.append(path.name)
+    return names
+
+
+def choose_settings(
+    *,
+    default_backend: str = "",
+    default_exam: str = "",
+) -> tuple[str, Path]:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    exams = available_exam_folders()
+    if not exams:
+        raise SystemExit(f"No course folders found in {COURSES_ROOT}")
+    default_course = default_exam if default_exam in exams else (
+        DEFAULT_EXAM.name if DEFAULT_EXAM.name in exams else exams[0]
+    )
+    default_backend = (default_backend or os.environ.get("GRADER_BACKEND", "ollama")).strip().lower()
+    if default_backend not in {"ollama", "deepseek"}:
+        default_backend = "ollama"
+
+    selection: dict[str, str | Path | None] = {"backend": None, "exam": None}
+
+    root = tk.Tk()
+    root.title("AI Exam Grader")
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+
+    frame = ttk.Frame(root, padding=16)
+    frame.grid(row=0, column=0, sticky="nsew")
+
+    ttk.Label(frame, text="Backend").grid(row=0, column=0, sticky="w", pady=(0, 4))
+    backend_var = tk.StringVar(value=default_backend)
+    backend_box = ttk.Combobox(
+        frame,
+        textvariable=backend_var,
+        values=["ollama", "deepseek"],
+        state="readonly",
+        width=28,
+    )
+    backend_box.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+
+    ttk.Label(frame, text="Course").grid(row=2, column=0, sticky="w", pady=(0, 4))
+    course_var = tk.StringVar(value=default_course)
+    course_box = ttk.Combobox(
+        frame,
+        textvariable=course_var,
+        values=exams,
+        state="readonly",
+        width=28,
+    )
+    course_box.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+    ttk.Label(
+        frame,
+        text=f"Courses are loaded from the {COURSES_ROOT.name} folder.",
+        foreground="#555555",
+    ).grid(row=4, column=0, sticky="w", pady=(0, 12))
+
+    status = ttk.Label(frame, text="")
+    status.grid(row=5, column=0, sticky="w", pady=(0, 8))
+
+    def start() -> None:
+        backend = backend_var.get().strip().lower()
+        course = course_var.get().strip()
+        if backend not in {"ollama", "deepseek"}:
+            messagebox.showerror("AI Exam Grader", "Choose ollama or deepseek.")
+            return
+        if course not in exams:
+            messagebox.showerror("AI Exam Grader", "Choose a course from the list.")
+            return
+        exam_dir = resolve_course_dir(course)
+        if not exam_dir.exists() or not exam_dir.is_dir():
+            messagebox.showerror("AI Exam Grader", f"Course folder not found: {course}")
+            return
+        if not (exam_dir / "grading_rule.json").exists():
+            messagebox.showerror("AI Exam Grader", f"Missing grading_rule.json in {exam_dir.name}")
+            return
+        if not (exam_dir / "questions.txt").exists():
+            messagebox.showerror(
+                "AI Exam Grader",
+                f"Missing questions.txt in {exam_dir.name}. Run convert_docx.py first.",
+            )
+            return
+        selection["backend"] = backend
+        selection["exam"] = exam_dir
+        root.destroy()
+
+    def cancel() -> None:
+        root.destroy()
+
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=6, column=0, sticky="e")
+    ttk.Button(buttons, text="Cancel", command=cancel).grid(row=0, column=0, padx=(0, 8))
+    ttk.Button(buttons, text="Start", command=start).grid(row=0, column=1)
+
+    root.bind("<Return>", lambda _event: start())
+    root.bind("<Escape>", lambda _event: cancel())
+    root.update_idletasks()
+    width = root.winfo_width()
+    height = root.winfo_height()
+    x = (root.winfo_screenwidth() - width) // 2
+    y = (root.winfo_screenheight() - height) // 3
+    root.geometry(f"+{x}+{y}")
+    root.mainloop()
+
+    if selection["backend"] is None or selection["exam"] is None:
+        raise SystemExit(0)
+    return str(selection["backend"]), Path(selection["exam"])
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Photograph and grade exams.")
     parser.add_argument(
         "--backend",
         choices=["ollama", "deepseek"],
         default="",
-        help="Vision backend. Default is ollama with qwen3.8:27b. Use deepseek when a DeepSeek key is set.",
+        help="Optional. Prefer the startup dropdown unless scripting.",
     )
-    parser.add_argument("--exam", type=Path, default=DEFAULT_EXAM, help="Exam folder with rules and answer key.")
+    parser.add_argument(
+        "--exam",
+        type=Path,
+        default=None,
+        help="Optional. Prefer the startup course box unless scripting.",
+    )
     parser.add_argument("--camera", type=int, default=0, help="Camera index. Default is 0.")
     parser.add_argument("--output", type=Path, default=None, help="Folder for graded student work.")
     parser.add_argument(
@@ -957,15 +1094,30 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     load_dotenv(ROOT / ".env")
     args = parse_args()
-    exam_dir = resolve_exam_dir(args.exam if args.exam.is_absolute() else (ROOT / args.exam))
+
+    if args.from_folder is not None:
+        if args.exam is None:
+            raise SystemExit("When using --from-folder, also pass --exam <course folder>.")
+        exam_dir = resolve_course_dir(args.exam)
+        backend = args.backend
+    else:
+        default_exam = ""
+        if args.exam is not None:
+            default_exam = args.exam.name if isinstance(args.exam, Path) else str(args.exam)
+        backend, exam_dir = choose_settings(
+            default_backend=args.backend,
+            default_exam=default_exam,
+        )
+
     if not (exam_dir / "grading_rule.json").exists():
         raise SystemExit(f"Missing grading_rule.json in {exam_dir}")
     if not (exam_dir / "questions.txt").exists():
         raise SystemExit(
             f"Missing questions.txt in {exam_dir}. Run convert_docx.py first."
         )
-    grader = build_grader(args.backend)
-    print(f"Using {args.backend or os.environ.get('GRADER_BACKEND', 'ollama')} backend")
+    grader = build_grader(backend)
+    print(f"Using {backend or os.environ.get('GRADER_BACKEND', 'ollama')} backend")
+    print(f"Course folder: {exam_dir.name}")
     if args.output is None:
         output_root = OUTPUT_ROOT / exam_dir.name
     elif args.output.is_absolute():
