@@ -1,0 +1,1 @@
+This is the first page of a student exam. Read the handwritten or printed student name and email. Return JSON only with keys name and email. Use an empty string when a field is missing or unreadable.

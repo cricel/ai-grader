@@ -1,0 +1,75 @@
+These sample solutions are examples only. Do not grade by matching them.
+A different solution is correct when it satisfies the question.
+Read each question, work out what a correct answer must do, then check the student's work against that question.
+
+3.1
+width = 6
+height = 4
+for i in range(height):
+    for j in range(width):
+        if i == 0 or i == height - 1 or j == 0 or j == width - 1:
+            print("*", end="")
+        else:
+            print(" ", end="")
+    print()
+
+3.2
+if a >= b and a >= c:
+    if b >= c:
+        print(a, b, c)
+    else:
+        print(a, c, b)
+elif b >= a and b >= c:
+    if a >= c:
+        print(b, a, c)
+    else:
+        print(b, c, a)
+else:
+    if a >= b:
+        print(c, a, b)
+    else:
+        print(c, b, a)
+
+3.3
+numbers = [3, 5, 3, 7, 5, 9]
+duplicates = []
+for n in numbers:
+    if numbers.count(n) > 1 and n not in duplicates:
+        duplicates.append(n)
+print(duplicates)
+
+4
+def find_events(filename, event_type):
+    matches = []
+    with open(filename, "r") as f:
+        for line in f:
+            parts = line.split(":", 1)
+            if len(parts) != 2:
+                continue
+            kind = parts[0].strip()
+            message = parts[1].strip()
+            if kind == event_type.strip():
+                matches.append(message)
+    return matches
+
+event_type = input("Enter an event type: ")
+results = find_events("events.txt", event_type)
+if not results:
+    print("No matching events")
+else:
+    for message in results:
+        print(message)
+
+5.1
+class SmartDevice(Device):
+    def energy(self, hours):
+        return super().energy(hours) * 0.8
+
+5.2
+devices = [Device("Fan", 100), SmartDevice("Light", 50)]
+total = 0
+for device in devices:
+    usage = device.energy(3)
+    print(device.name, usage)
+    total += usage
+print(total)

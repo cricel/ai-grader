@@ -1,4 +1,4 @@
-"""Photograph an ET2100 exam and grade it with DeepSeek vision."""
+"""Photograph an exam and grade it with DeepSeek or local Ollama vision."""
 
 from __future__ import annotations
 
@@ -8,8 +8,12 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -21,97 +25,33 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_EXAM = ROOT / "et2100"
 OUTPUT_ROOT = ROOT / "graded"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+CAPTURE_WIDTH = 1920
+CAPTURE_HEIGHT = 1080
+PREVIEW_WIDTH = 480
+PREVIEW_HEIGHT = 270
 
-Q1_IDS = [f"1.{i}" for i in range(1, 7)]
-Q2_IDS = [f"2.{i}" for i in range(1, 7)]
-Q3_IDS = ["3.1", "3.2", "3.3"]
-Q5_IDS = ["5.1", "5.2"]
+DEFAULT_NAME_PROMPT = (
+    "This is the first page of a student exam. Read the handwritten or printed "
+    "student name and email. Return JSON only with keys name and email. "
+    "Use an empty string when a field is missing or unreadable."
+)
 
-MAX_SCORES = {
-    **{qid: 2 for qid in Q1_IDS},
-    **{qid: 2 for qid in Q2_IDS},
-    **{qid: 3 for qid in Q3_IDS},
-    "4": 6,
-    **{qid: 3 for qid in Q5_IDS},
-    "6": 10,
-}
+DEFAULT_GRADE_PROMPT = """
+Grade this photographed student exam. Read every page carefully, including handwriting and answers continued on later pages.
 
-REFERENCE_SOLUTIONS = """
-These sample solutions are examples only. Do not grade by matching them.
-A different solution is correct when it satisfies the question.
-Read each question, work out what a correct answer must do, then check the student's work against that question.
+Exam questions:
+{questions}
 
-3.1
-width = 6
-height = 4
-for i in range(height):
-    for j in range(width):
-        if i == 0 or i == height - 1 or j == 0 or j == width - 1:
-            print("*", end="")
-        else:
-            print(" ", end="")
-    print()
+Answer key:
+{answer_key}
 
-3.2
-if a >= b and a >= c:
-    if b >= c:
-        print(a, b, c)
-    else:
-        print(a, c, b)
-elif b >= a and b >= c:
-    if a >= c:
-        print(b, a, c)
-    else:
-        print(b, c, a)
-else:
-    if a >= b:
-        print(c, a, b)
-    else:
-        print(c, b, a)
+Grading rules:
+{grading_rules}
 
-3.3
-numbers = [3, 5, 3, 7, 5, 9]
-duplicates = []
-for n in numbers:
-    if numbers.count(n) > 1 and n not in duplicates:
-        duplicates.append(n)
-print(duplicates)
+{reference_solutions}
 
-4
-def find_events(filename, event_type):
-    matches = []
-    with open(filename, "r") as f:
-        for line in f:
-            parts = line.split(":", 1)
-            if len(parts) != 2:
-                continue
-            kind = parts[0].strip()
-            message = parts[1].strip()
-            if kind == event_type.strip():
-                matches.append(message)
-    return matches
-
-event_type = input("Enter an event type: ")
-results = find_events("events.txt", event_type)
-if not results:
-    print("No matching events")
-else:
-    for message in results:
-        print(message)
-
-5.1
-class SmartDevice(Device):
-    def energy(self, hours):
-        return super().energy(hours) * 0.8
-
-5.2
-devices = [Device("Fan", 100), SmartDevice("Light", 50)]
-total = 0
-for device in devices:
-    usage = device.energy(3)
-    print(device.name, usage)
-    total += usage
-print(total)
+Read each question, check the student's work against that question, and follow the grading rules.
+Return JSON only with keys answers, grades, and notes.
 """.strip()
 
 
@@ -131,6 +71,34 @@ def load_dotenv(path: Path) -> None:
 def load_json(path: Path) -> dict:
     with path.open(encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def fill_prompt(template: str, values: dict[str, str]) -> str:
+    filled = template
+    for key, value in values.items():
+        filled = filled.replace("{" + key + "}", value)
+    return filled
+
+
+def load_optional_text(path: Path, default: str = "") -> str:
+    if path.exists():
+        return path.read_text(encoding="utf-8").strip()
+    return default
+
+
+def load_exam_config(exam_dir: Path) -> dict:
+    path = exam_dir / "exam.json"
+    if path.exists():
+        config = load_json(path)
+    else:
+        config = {}
+    config.setdefault("name", exam_dir.name)
+    config.setdefault("window_title", f"{exam_dir.name} Grader")
+    config.setdefault("true_false_points", 2)
+    config.setdefault("multiple_choice_points", 2)
+    config.setdefault("multiple_choice_partial", 1)
+    config.setdefault("max_scores", {})
+    return config
 
 
 def load_exam_questions(exam_dir: Path) -> str:
@@ -167,22 +135,42 @@ def safe_folder_name(name: str) -> str:
     return cleaned[:80]
 
 
+def next_student_number(base: Path) -> int:
+    highest = 0
+    if base.exists():
+        for path in base.iterdir():
+            match = re.match(r"^(\d+)_", path.name)
+            if path.is_dir() and match:
+                highest = max(highest, int(match.group(1)))
+    return highest + 1
+
+
+def numbered_student_dir(base: Path, name: str, number: int | None = None) -> tuple[Path, int]:
+    base.mkdir(parents=True, exist_ok=True)
+    assigned = next_student_number(base) if number is None else number
+    while True:
+        folder = base / f"{assigned:02d}_{safe_folder_name(name)}"
+        if not folder.exists():
+            return folder, assigned
+        assigned += 1
+
+
 def unique_student_dir(base: Path, name: str) -> Path:
-    folder = base / safe_folder_name(name)
-    if not folder.exists():
-        return folder
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return base / f"{safe_folder_name(name)}_{stamp}"
+    folder, _number = numbered_student_dir(base, name)
+    return folder
 
 
-def encode_image(path: Path, max_side: int = 2000, quality: int = 85) -> str:
+def encode_image_b64(path: Path, max_side: int = 2000, quality: int = 85) -> str:
     with Image.open(path) as image:
         image = image.convert("RGB")
         image.thumbnail((max_side, max_side))
         buffer = io.BytesIO()
         image.save(buffer, format="JPEG", quality=quality, optimize=True)
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/jpeg;base64,{encoded}"
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def encode_image(path: Path, max_side: int = 2000, quality: int = 85) -> str:
+    return f"data:image/jpeg;base64,{encode_image_b64(path, max_side, quality)}"
 
 
 def image_part(path: Path) -> dict:
@@ -224,7 +212,59 @@ def message_text(response) -> str:
     return content or ""
 
 
-class DeepSeekGrader:
+class VisionGrader:
+    def page_content(self, prompt: str, image_paths: list[Path]) -> list[dict]:
+        content: list[dict] = [{"type": "text", "text": prompt}]
+        for index, path in enumerate(image_paths, start=1):
+            content.append({"type": "text", "text": f"Page {index}:"})
+            content.append(image_part(path))
+        return content
+
+    def read_student(self, image_path: Path, exam_dir: Path | None = None) -> dict:
+        prompt = DEFAULT_NAME_PROMPT
+        if exam_dir is not None:
+            prompt = load_optional_text(exam_dir / "name_prompt.txt", DEFAULT_NAME_PROMPT)
+        data = self.complete(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        image_part(image_path),
+                    ],
+                }
+            ],
+            thinking=False,
+        )
+        name = str(data.get("name") or "").strip()
+        email = str(data.get("email") or "").strip()
+        return {"name": name, "email": email}
+
+    def grade_pages(self, image_paths: list[Path], exam_dir: Path) -> dict:
+        questions = load_exam_questions(exam_dir)
+        rules = load_json(exam_dir / "grading_rule.json")
+        key_path = exam_dir / "quick_check.json"
+        key = load_json(key_path) if key_path.exists() else {}
+        template = load_optional_text(exam_dir / "grade_prompt.txt", DEFAULT_GRADE_PROMPT)
+        prompt = fill_prompt(template, {
+            "questions": questions,
+            "answer_key": json.dumps(key, indent=2),
+            "grading_rules": json.dumps(rules, indent=2),
+            "reference_solutions": load_optional_text(exam_dir / "reference_solutions.txt"),
+        })
+        result = self.complete(
+            [{"role": "user", "content": self.page_content(prompt, image_paths)}],
+            thinking=True,
+            effort="max",
+        )
+        if not isinstance(result.get("answers"), dict):
+            result["answers"] = {}
+        if not isinstance(result.get("grades"), dict):
+            result["grades"] = {}
+        return result
+
+
+class DeepSeekGrader(VisionGrader):
     def __init__(self) -> None:
         api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
         if not api_key:
@@ -257,215 +297,85 @@ class DeepSeekGrader:
                 time.sleep(1.5 * (attempt + 1))
         raise RuntimeError(f"DeepSeek request failed: {last_error}") from last_error
 
-    def page_content(self, prompt: str, image_paths: list[Path]) -> list[dict]:
-        content: list[dict] = [{"type": "text", "text": prompt}]
-        for index, path in enumerate(image_paths, start=1):
-            content.append({"type": "text", "text": f"Page {index}:"})
-            content.append(image_part(path))
-        return content
 
-    def read_student(self, image_path: Path) -> dict:
-        prompt = (
-            "This is the first page of a student exam. Read the handwritten or printed "
-            "student name and email. Return JSON only with keys name and email. "
-            "Use an empty string when a field is missing or unreadable."
-        )
-        data = self.complete(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        image_part(image_path),
-                    ],
-                }
-            ],
-            thinking=True,
-            effort="high",
-        )
-        name = str(data.get("name") or "").strip()
-        email = str(data.get("email") or "").strip()
-        return {"name": name, "email": email}
+def ollama_messages(messages: list[dict]) -> list[dict]:
+    converted = []
+    for message in messages:
+        content = message.get("content", "")
+        if isinstance(content, str):
+            converted.append({"role": message.get("role", "user"), "content": content})
+            continue
+        texts = []
+        images = []
+        for part in content:
+            if part.get("type") == "text":
+                texts.append(part.get("text", ""))
+            elif part.get("type") == "image_url":
+                url = part.get("image_url", {}).get("url", "")
+                if "," in url:
+                    images.append(url.split(",", 1)[1])
+                elif url:
+                    images.append(url)
+        item = {"role": message.get("role", "user"), "content": "\n".join(texts)}
+        if images:
+            item["images"] = images
+        converted.append(item)
+    return converted
 
-    def grade_pages(self, image_paths: list[Path], exam_dir: Path) -> dict:
-        questions = load_exam_questions(exam_dir)
-        rules = load_json(exam_dir / "grading_rule.json")
-        key = load_json(exam_dir / "quick_check.json")
 
-        print("Reading the student's answers...")
-        transcription = self.complete(
-            [
-                {
-                    "role": "user",
-                    "content": self.page_content(
-                        f"""
-Read every photographed exam page, including handwriting and answers continued on later pages.
-Transcribe the student's answer for every question. Do not grade yet.
+class OllamaGrader(VisionGrader):
+    def __init__(self) -> None:
+        host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").strip().rstrip("/")
+        if not host.startswith("http://") and not host.startswith("https://"):
+            host = "http://" + host
+        self.host = host
+        self.model = os.environ.get("OLLAMA_MODEL", "qwen3.8:27b").strip() or "qwen3.8:27b"
+        try:
+            with urllib.request.urlopen(self.host + "/api/tags", timeout=5) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise SystemExit(
+                f"Could not reach Ollama at {self.host}. Start Ollama in WSL and try again. {exc}"
+            ) from exc
+        names = {item.get("name") for item in payload.get("models", [])}
+        if self.model not in names and f"{self.model}:latest" not in names:
+            raise SystemExit(f"Ollama model {self.model} is not installed.")
 
-Exam questions:
-{questions}
+    def complete(self, messages: list[dict], *, thinking: bool, effort: str = "max") -> dict:
+        last_error: Exception | None = None
+        body = {
+            "model": self.model,
+            "messages": ollama_messages(messages),
+            "stream": False,
+            "format": "json",
+            "think": thinking,
+        }
+        encoded = json.dumps(body).encode("utf-8")
+        for attempt in range(3):
+            try:
+                request = urllib.request.Request(
+                    self.host + "/api/chat",
+                    data=encoded,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=1800) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                content = (payload.get("message") or {}).get("content") or ""
+                return parse_json_content(content)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                time.sleep(1.5 * (attempt + 1))
+        raise RuntimeError(f"Ollama request failed: {last_error}") from last_error
 
-Return JSON only:
-{{
-  "answers": {{
-    "1.1": true,
-    "1.2": false,
-    "1.3": null,
-    "1.4": true,
-    "1.5": true,
-    "1.6": false,
-    "2.1": ["A", "C"],
-    "2.2": [],
-    "2.3": ["A"],
-    "2.4": ["A", "C"],
-    "2.5": ["A", "C"],
-    "2.6": ["A", "B"],
-    "3.1": "transcribed solution",
-    "3.2": "transcribed solution",
-    "3.3": "transcribed solution",
-    "4": "transcribed solution",
-    "5.1": "transcribed solution",
-    "5.2": "transcribed solution",
-    "6": "transcribed solution"
-  }},
-  "notes": "unreadable pages or answers that continue across pages"
-}}
 
-For 1.1 through 1.6, use true, false, or null if blank or unreadable.
-For 2.1 through 2.6, return the selected letters, or [] if blank.
-For coding questions, transcribe the student's code or written solution as completely as possible.
-""".strip(),
-                        image_paths,
-                    ),
-                }
-            ],
-            thinking=True,
-            effort="max",
-        )
-
-        print("Checking answers against the questions...")
-        graded = self.complete(
-            [
-                {
-                    "role": "user",
-                    "content": self.page_content(
-                        f"""
-Grade this photographed student exam.
-
-Exam questions:
-{questions}
-
-Answer key for questions 1 and 2:
-{json.dumps(key, indent=2)}
-
-Grading rules:
-{json.dumps(rules, indent=2)}
-
-Student answers transcribed from the pages:
-{json.dumps(transcription, indent=2, ensure_ascii=False)}
-
-{REFERENCE_SOLUTIONS}
-
-How to grade:
-- Read each question first.
-- Work out what a correct answer must do for that question.
-- Check the student's work against the question, using the photos when the transcription is unclear.
-- For questions 1 and 2, verify the answer key against the question, then record the student's answer.
-  The official score for questions 1 and 2 is calculated later from the answer key.
-- For questions 3, 4, 5, and 6, decide whether the student's solution meets the question.
-  Accept equivalent logic, different variable names, and minor syntax mistakes when the idea is correct.
-- Do not require the student to match a sample solution.
-- Follow the grading rules, including partial credit and the instruction to avoid being overly strict.
-- A blank or missing answer scores 0.
-- Question 4 is one score out of 6. Question 6 is one score out of 10.
-- Questions 3 and 5 are scored per sub-question out of 3.
-
-Return JSON only with this shape:
-{{
-  "answers": {{
-    "1.1": true,
-    "1.2": false,
-    "1.3": null,
-    "1.4": true,
-    "1.5": true,
-    "1.6": false,
-    "2.1": ["A", "C"],
-    "2.2": [],
-    "2.3": ["A"],
-    "2.4": ["A", "C"],
-    "2.5": ["A", "C"],
-    "2.6": ["A", "B"],
-    "3.1": "transcribed solution",
-    "3.2": "transcribed solution",
-    "3.3": "transcribed solution",
-    "4": "transcribed solution",
-    "5.1": "transcribed solution",
-    "5.2": "transcribed solution",
-    "6": "transcribed solution"
-  }},
-  "grades": {{
-    "3.1": {{"score": 0, "comment": "short reason"}},
-    "3.2": {{"score": 0, "comment": "short reason"}},
-    "3.3": {{"score": 0, "comment": "short reason"}},
-    "4": {{"score": 0, "comment": "short reason"}},
-    "5.1": {{"score": 0, "comment": "short reason"}},
-    "5.2": {{"score": 0, "comment": "short reason"}},
-    "6": {{"score": 0, "comment": "short reason"}}
-  }},
-  "notes": "anything the instructor should know, such as unreadable pages"
-}}
-""".strip(),
-                        image_paths,
-                    ),
-                }
-            ],
-            thinking=True,
-            effort="max",
-        )
-
-        print("Double-checking the grades...")
-        reviewed = self.complete(
-            [
-                {
-                    "role": "user",
-                    "content": self.page_content(
-                        f"""
-Review this exam grade. Check it again against the questions and the student's pages.
-
-Exam questions:
-{questions}
-
-Answer key for questions 1 and 2:
-{json.dumps(key, indent=2)}
-
-Grading rules:
-{json.dumps(rules, indent=2)}
-
-Current grading result:
-{json.dumps(graded, indent=2, ensure_ascii=False)}
-
-{REFERENCE_SOLUTIONS}
-
-Review rules:
-- Re-read each question and the student's answer.
-- Correct any transcription mistake you can see on the photos.
-- Correct a score when the student's work meets the question but was marked down for differing from a sample solution.
-- Correct a score when the work does not actually answer the question.
-- Keep partial credit when the grading rules call for it.
-- Return the same JSON shape as the current grading result, with answers, grades, and notes.
-""".strip(),
-                        image_paths,
-                    ),
-                }
-            ],
-            thinking=True,
-            effort="max",
-        )
-        if not isinstance(reviewed.get("answers"), dict):
-            reviewed["answers"] = graded.get("answers") or transcription.get("answers") or {}
-        if not isinstance(reviewed.get("grades"), dict):
-            reviewed["grades"] = graded.get("grades") or {}
-        return reviewed
+def build_grader(backend: str) -> VisionGrader:
+    chosen = (backend or os.environ.get("GRADER_BACKEND", "ollama")).strip().lower()
+    if chosen == "deepseek":
+        return DeepSeekGrader()
+    if chosen == "ollama":
+        return OllamaGrader()
+    raise SystemExit("Backend must be ollama or deepseek.")
 
 
 def as_bool(value) -> bool | None:
@@ -503,25 +413,30 @@ def as_choices(value) -> list[str]:
     return []
 
 
-def score_true_false(student, expected: bool) -> tuple[float, str]:
+def score_true_false(student, expected: bool, points: float) -> tuple[float, str]:
     parsed = as_bool(student)
     if parsed is None:
         return 0, "blank or unreadable"
-    if parsed is expected:
-        return 2, "correct"
+    if parsed is bool(expected):
+        return points, "correct"
     return 0, "incorrect"
 
 
-def score_multiple_choice(student, expected: list[str]) -> tuple[float, str]:
+def score_multiple_choice(
+    student,
+    expected: list[str],
+    points: float,
+    partial: float,
+) -> tuple[float, str]:
     chosen = set(as_choices(student))
-    correct = {item.upper() for item in expected}
+    correct = {str(item).upper() for item in expected}
     if not chosen:
         return 0, "blank or unreadable"
     if chosen == correct:
-        return 2, "all correct"
+        return points, "all correct"
     if chosen.isdisjoint(correct):
         return 0, "all wrong"
-    return 1, "partially correct"
+    return partial, "partially correct"
 
 
 def clamp_score(value, maximum: float) -> float:
@@ -536,8 +451,7 @@ def clamp_score(value, maximum: float) -> float:
     return round(score, 2)
 
 
-def grade_entry(raw_grades: dict, qid: str) -> dict:
-    maximum = MAX_SCORES[qid]
+def grade_entry(raw_grades: dict, qid: str, maximum: float) -> dict:
     item = raw_grades.get(qid, {})
     if not isinstance(item, dict):
         item = {"score": item, "comment": ""}
@@ -546,12 +460,25 @@ def grade_entry(raw_grades: dict, qid: str) -> dict:
     return {"score": score, "max": maximum, "comment": comment}
 
 
+def question_group(qid: str) -> str:
+    return qid.split(".", 1)[0]
+
+
+def add_item(breakdown: dict, qid: str, item: dict) -> None:
+    group = question_group(qid)
+    section = breakdown.setdefault(group, {"score": 0.0, "max": 0.0, "items": {}})
+    section["items"][qid] = item
+    section["score"] += item["score"]
+    section["max"] += item["max"]
+
+
 def build_report(
     student_name: str,
     email: str,
     model_result: dict,
     answer_key: dict,
     image_names: list[str],
+    exam_config: dict,
 ) -> dict:
     answers = model_result.get("answers") or {}
     if not isinstance(answers, dict):
@@ -561,66 +488,51 @@ def build_report(
         raw_grades = {}
 
     breakdown: dict[str, dict] = {}
+    true_false_points = float(exam_config.get("true_false_points", 2))
+    choice_points = float(exam_config.get("multiple_choice_points", 2))
+    choice_partial = float(exam_config.get("multiple_choice_partial", 1))
 
-    q1_items = {}
-    q1_total = 0.0
-    for qid in Q1_IDS:
-        score, comment = score_true_false(answers.get(qid), bool(answer_key[qid]))
-        q1_items[qid] = {
-            "score": score,
-            "max": 2,
-            "comment": comment,
-            "student_answer": as_bool(answers.get(qid)),
-            "expected": answer_key[qid],
-        }
-        q1_total += score
-    breakdown["1"] = {"score": q1_total, "max": 12, "items": q1_items}
+    for qid, expected in answer_key.items():
+        if isinstance(expected, bool):
+            score, comment = score_true_false(answers.get(qid), expected, true_false_points)
+            add_item(breakdown, qid, {
+                "score": score,
+                "max": true_false_points,
+                "comment": comment,
+                "student_answer": as_bool(answers.get(qid)),
+                "expected": expected,
+            })
+        elif isinstance(expected, list):
+            score, comment = score_multiple_choice(
+                answers.get(qid),
+                expected,
+                choice_points,
+                choice_partial,
+            )
+            add_item(breakdown, qid, {
+                "score": score,
+                "max": choice_points,
+                "comment": comment,
+                "student_answer": as_choices(answers.get(qid)),
+                "expected": expected,
+            })
 
-    q2_items = {}
-    q2_total = 0.0
-    for qid in Q2_IDS:
-        score, comment = score_multiple_choice(answers.get(qid), list(answer_key[qid]))
-        q2_items[qid] = {
-            "score": score,
-            "max": 2,
-            "comment": comment,
-            "student_answer": as_choices(answers.get(qid)),
-            "expected": answer_key[qid],
-        }
-        q2_total += score
-    breakdown["2"] = {"score": q2_total, "max": 12, "items": q2_items}
-
-    q3_items = {}
-    q3_total = 0.0
-    for qid in Q3_IDS:
-        q3_items[qid] = grade_entry(raw_grades, qid)
-        q3_items[qid]["student_answer"] = answers.get(qid, "")
-        q3_total += q3_items[qid]["score"]
-    breakdown["3"] = {"score": q3_total, "max": 9, "items": q3_items}
-
-    q4 = grade_entry(raw_grades, "4")
-    q4["student_answer"] = answers.get("4", "")
-    breakdown["4"] = {"score": q4["score"], "max": 6, "items": {"4": q4}}
-
-    q5_items = {}
-    q5_total = 0.0
-    for qid in Q5_IDS:
-        q5_items[qid] = grade_entry(raw_grades, qid)
-        q5_items[qid]["student_answer"] = answers.get(qid, "")
-        q5_total += q5_items[qid]["score"]
-    breakdown["5"] = {"score": q5_total, "max": 6, "items": q5_items}
-
-    q6 = grade_entry(raw_grades, "6")
-    q6["student_answer"] = answers.get("6", "")
-    breakdown["6"] = {"score": q6["score"], "max": 10, "items": {"6": q6}}
+    max_scores = exam_config.get("max_scores") or {}
+    for qid, maximum in max_scores.items():
+        if qid in answer_key:
+            continue
+        item = grade_entry(raw_grades, str(qid), float(maximum))
+        item["student_answer"] = answers.get(qid, answers.get(str(qid), ""))
+        add_item(breakdown, str(qid), item)
 
     total = sum(section["score"] for section in breakdown.values())
+    max_total = sum(section["max"] for section in breakdown.values())
     return {
         "student_name": student_name,
         "student_email": email,
-        "exam": "ET2100 Final Exam",
+        "exam": exam_config.get("name", "Exam"),
         "total": total,
-        "max_total": 55,
+        "max_total": max_total,
         "questions": breakdown,
         "notes": str(model_result.get("notes") or "").strip(),
         "images": image_names,
@@ -666,6 +578,13 @@ def save_report(folder: Path, report: dict, model_result: dict) -> None:
     )
 
 
+def save_page(folder: Path, index: int, frame) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"page_{index:02d}.jpg"
+    cv2.imwrite(str(path), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return path
+
+
 def save_captures(folder: Path, frames: list) -> list[Path]:
     folder.mkdir(parents=True, exist_ok=True)
     paths = []
@@ -690,18 +609,90 @@ def copy_existing_images(source: Path, folder: Path) -> list[Path]:
     return save_captures(folder, files)
 
 
-def ask_name(suggested: str) -> str:
-    if suggested:
-        typed = input(f"Student name [{suggested}] (Enter to keep, or type a correction): ").strip()
-        return typed or suggested
-    while True:
-        typed = input("Could not read the student name. Type the name: ").strip()
-        if typed:
-            return typed
+def read_name_from_frame(grader: VisionGrader, frame, output_root: Path, exam_dir: Path) -> dict:
+    output_root.mkdir(parents=True, exist_ok=True)
+    path = output_root / f"_name_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.jpg"
+    cv2.imwrite(str(path), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    try:
+        return grader.read_student(path, exam_dir)
+    except Exception as exc:  # noqa: BLE001
+        return {"name": "", "email": "", "error": str(exc)}
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def grade_saved_student(
+    grader: VisionGrader,
+    exam_dir: Path,
+    folder: Path,
+    name: str,
+    email: str,
+    label: str = "",
+    active: list[str] | None = None,
+    lock: threading.Lock | None = None,
+) -> None:
+    display = label or name
+    if active is not None and lock is not None:
+        with lock:
+            active.append(display)
+    print(f"Grading {display}")
+    image_paths = sorted(folder.glob("page_*.jpg"))
+    try:
+        model_result = grader.grade_pages(image_paths, exam_dir)
+        key_path = exam_dir / "quick_check.json"
+        report = build_report(
+            name,
+            email,
+            model_result,
+            load_json(key_path) if key_path.exists() else {},
+            [path.name for path in image_paths],
+            load_exam_config(exam_dir),
+        )
+        save_report(folder, report, model_result)
+        print(f"Finished {display}")
+    except Exception as exc:  # noqa: BLE001
+        (folder / "grade_error.txt").write_text(str(exc) + "\n", encoding="utf-8")
+        print(f"Failed {display}")
+    finally:
+        if active is not None and lock is not None:
+            with lock:
+                if display in active:
+                    active.remove(display)
+
+
+def save_student_pages(
+    output_root: Path,
+    frames: list,
+    name: str,
+) -> Path:
+    output_root.mkdir(parents=True, exist_ok=True)
+    folder = unique_student_dir(output_root, name or "unknown_student")
+    save_captures(folder, frames)
+    return folder
+
+
+def start_grading_thread(
+    grader: VisionGrader,
+    exam_dir: Path,
+    folder: Path,
+    name: str,
+    email: str,
+    workers: list[threading.Thread],
+    label: str = "",
+    active: list[str] | None = None,
+    lock: threading.Lock | None = None,
+) -> None:
+    worker = threading.Thread(
+        target=grade_saved_student,
+        args=(grader, exam_dir, folder, name, email, label, active, lock),
+        daemon=False,
+    )
+    worker.start()
+    workers.append(worker)
 
 
 def grade_student(
-    grader: DeepSeekGrader,
+    grader: VisionGrader,
     exam_dir: Path,
     frames: list,
     output_root: Path,
@@ -716,67 +707,52 @@ def grade_student(
     else:
         image_paths = save_captures(staging, frames)
 
-    print("Reading the student name from the first page...")
     identity = {"name": known_name, "email": known_email}
     if not identity["name"]:
         try:
-            identity = grader.read_student(image_paths[0])
-        except Exception as exc:  # noqa: BLE001
-            print(f"Name lookup failed: {exc}")
+            identity = grader.read_student(image_paths[0], exam_dir)
+        except Exception:
             identity = {"name": "", "email": ""}
 
-    name = identity.get("name") or known_name
+    name = identity.get("name") or known_name or "unknown_student"
     email = identity.get("email") or known_email
-    if sys.stdin.isatty():
-        name = ask_name(name)
-    elif not name:
-        name = "unknown_student"
-    print(f"Student: {name}" + (f" <{email}>" if email else ""))
-
     folder = unique_student_dir(output_root, name)
     staging.rename(folder)
-    image_paths = sorted(folder.glob("page_*.jpg"))
-
-    print(f"Grading {len(image_paths)} page(s) for {name}...")
-    model_result = grader.grade_pages(image_paths, exam_dir)
-    report = build_report(
-        name,
-        email,
-        model_result,
-        load_json(exam_dir / "quick_check.json"),
-        [path.name for path in image_paths],
-    )
-    save_report(folder, report, model_result)
-    print(format_report(report))
-    print(f"Saved to {folder}")
+    grade_saved_student(grader, exam_dir, folder, name, email)
     return folder
 
 
+def capture_frame(frame):
+    if frame.shape[1] == CAPTURE_WIDTH and frame.shape[0] == CAPTURE_HEIGHT:
+        return frame
+    return cv2.resize(frame, (CAPTURE_WIDTH, CAPTURE_HEIGHT), interpolation=cv2.INTER_AREA)
+
+
 def draw_overlay(frame, lines: list[str]):
-    preview = frame.copy()
-    y = 28
+    preview = cv2.resize(frame, (PREVIEW_WIDTH, PREVIEW_HEIGHT), interpolation=cv2.INTER_AREA)
+    y = 18
     for line in lines:
         cv2.putText(
             preview,
             line,
-            (16, y),
+            (8, y),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
+            0.42,
             (0, 0, 0),
-            4,
+            3,
             cv2.LINE_AA,
         )
         cv2.putText(
             preview,
             line,
-            (16, y),
+            (8, y),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
+            0.42,
             (255, 255, 255),
-            2,
+            1,
             cv2.LINE_AA,
         )
-        y += 30
+        y += 18
     return preview
 
 
@@ -798,8 +774,8 @@ def try_open_camera(index: int, backend: int):
     if frame is None:
         cap.release()
         return None
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAPTURE_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAPTURE_HEIGHT)
     return cap
 
 
@@ -825,16 +801,25 @@ def open_camera(index: int):
                 print(f"Camera {index} did not return frames. Using camera {candidate}.")
                 return cap
     raise SystemExit(
-        f"Could not open camera {index}. Close other apps using the camera, such as Windows Camera or Teams, "
-        "and try --camera with another index."
+        f"Could not open camera {index}. The camera opened but returned no frames. "
+        "Close the Windows Camera app, Teams, or any other app using the camera, then run the grader again."
     )
 
 
-def capture_loop(args, grader: DeepSeekGrader, exam_dir: Path, output_root: Path) -> None:
+def capture_loop(args, grader: VisionGrader, exam_dir: Path, output_root: Path) -> None:
     cap = open_camera(args.camera)
-    window = "ET2100 Grader"
+    window = str(load_exam_config(exam_dir).get("window_title") or "Exam Grader")
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(window, PREVIEW_WIDTH, PREVIEW_HEIGHT)
     frames: list = []
+    sized_preview = False
+    student_name = ""
+    student_email = ""
+    student_number = 0
+    student_folder: Path | None = None
+    workers: list[threading.Thread] = []
+    grading_now: list[str] = []
+    grading_lock = threading.Lock()
     status = "First page should show the student name."
     print("Camera ready. Press p to photograph a page, g to grade this student, u to undo, q to quit.")
 
@@ -845,60 +830,112 @@ def capture_loop(args, grader: DeepSeekGrader, exam_dir: Path, output_root: Path
                 status = "Camera frame failed. Check the camera."
                 time.sleep(0.05)
                 continue
+            frame = capture_frame(frame)
+            with grading_lock:
+                grading_text = ", ".join(grading_now) if grading_now else "none"
+            current_text = (
+                f"{student_number:02d} {student_name}"
+                if student_name
+                else "waiting for first page"
+            )
             lines = [
                 "p: photo   g: grade student   u: undo   q: quit",
-                f"Pages captured: {len(frames)}",
+                f"Current: {current_text}",
+                f"Pages: {len(frames)}",
+                f"Grading: {grading_text}",
                 status,
             ]
             cv2.imshow(window, draw_overlay(frame, lines))
+            if not sized_preview:
+                cv2.resizeWindow(window, PREVIEW_WIDTH, PREVIEW_HEIGHT)
+                sized_preview = True
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
-                if frames:
-                    incomplete = output_root / f"_incomplete_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                    save_captures(incomplete, frames)
-                    print(f"Saved unfinished captures to {incomplete}")
                 break
             if key in (ord("p"), ord("P")):
-                frames.append(frame.copy())
-                status = f"Captured page {len(frames)}."
-                print(status)
+                if not frames:
+                    status = "Reading student name..."
+                    cv2.imshow(window, draw_overlay(frame, [
+                        "p: photo   g: grade student   u: undo   q: quit",
+                        "Current: waiting for first page",
+                        "Pages: 1",
+                        status,
+                    ]))
+                    cv2.resizeWindow(window, PREVIEW_WIDTH, PREVIEW_HEIGHT)
+                    cv2.waitKey(1)
+                    identity = read_name_from_frame(grader, frame, output_root, exam_dir)
+                    student_name = identity.get("name") or "unknown_student"
+                    student_email = identity.get("email") or ""
+                    student_folder, student_number = numbered_student_dir(output_root, student_name)
+                    student_folder.mkdir(parents=True, exist_ok=True)
+                    frames.append(frame.copy())
+                    save_page(student_folder, 1, frames[0])
+                    status = f"Captured page 1."
+                    print(f"Student {student_number:02d}: {student_name}")
+                else:
+                    frames.append(frame.copy())
+                    if student_folder is not None:
+                        save_page(student_folder, len(frames), frames[-1])
+                    status = f"Captured page {len(frames)}."
             elif key in (ord("u"), ord("U")):
                 if frames:
                     frames.pop()
+                    if student_folder is not None:
+                        last_page = student_folder / f"page_{len(frames) + 1:02d}.jpg"
+                        last_page.unlink(missing_ok=True)
+                    if not frames:
+                        if student_folder is not None and student_folder.exists():
+                            shutil.rmtree(student_folder)
+                        student_name = ""
+                        student_email = ""
+                        student_number = 0
+                        student_folder = None
                     status = f"Removed last page. {len(frames)} page(s) left."
-                    print(status)
                 else:
                     status = "Nothing to undo."
             elif key in (ord("g"), ord("G"), 13):
-                if not frames:
+                if not frames or student_folder is None:
                     status = "Capture the first page before grading."
                     continue
-                status = "Grading... look at the terminal."
-                cv2.imshow(window, draw_overlay(frame, [
-                    "p: photo   g: grade student   u: undo   q: quit",
-                    f"Pages captured: {len(frames)}",
-                    status,
-                ]))
-                cv2.waitKey(1)
-                try:
-                    grade_student(grader, exam_dir, frames, output_root)
-                    frames = []
-                    status = "Ready for the next student. First page should show the name."
-                except Exception as exc:  # noqa: BLE001
-                    status = "Grading failed. See the terminal."
-                    print(f"Grading failed: {exc}")
+                label = f"{student_number:02d} {student_name or 'unknown_student'}"
+                start_grading_thread(
+                    grader,
+                    exam_dir,
+                    student_folder,
+                    student_name or "unknown_student",
+                    student_email,
+                    workers,
+                    label,
+                    grading_now,
+                    grading_lock,
+                )
+                print(f"Queued grading for {label}")
+                frames = []
+                student_name = ""
+                student_email = ""
+                student_number = 0
+                student_folder = None
+                status = "Ready for the next student. First page should show the name."
             if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:
+        for worker in workers:
+            worker.join()
         cap.release()
         cv2.destroyAllWindows()
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Photograph and grade ET2100 exams with DeepSeek.")
+    parser = argparse.ArgumentParser(description="Photograph and grade exams.")
+    parser.add_argument(
+        "--backend",
+        choices=["ollama", "deepseek"],
+        default="",
+        help="Vision backend. Default is ollama with qwen3.8:27b. Use deepseek when a DeepSeek key is set.",
+    )
     parser.add_argument("--exam", type=Path, default=DEFAULT_EXAM, help="Exam folder with rules and answer key.")
     parser.add_argument("--camera", type=int, default=0, help="Camera index. Default is 0.")
-    parser.add_argument("--output", type=Path, default=OUTPUT_ROOT, help="Folder for graded student work.")
+    parser.add_argument("--output", type=Path, default=None, help="Folder for graded student work.")
     parser.add_argument(
         "--from-folder",
         type=Path,
@@ -918,8 +955,14 @@ def main() -> None:
         raise SystemExit(
             f"Missing questions.txt in {exam_dir}. Run convert_docx.py first."
         )
-    grader = DeepSeekGrader()
-    output_root = args.output if args.output.is_absolute() else (ROOT / args.output)
+    grader = build_grader(args.backend)
+    print(f"Using {args.backend or os.environ.get('GRADER_BACKEND', 'ollama')} backend")
+    if args.output is None:
+        output_root = OUTPUT_ROOT / exam_dir.name
+    elif args.output.is_absolute():
+        output_root = args.output
+    else:
+        output_root = ROOT / args.output
 
     if args.from_folder:
         source = args.from_folder if args.from_folder.is_absolute() else (ROOT / args.from_folder)

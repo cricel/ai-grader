@@ -1,0 +1,16 @@
+{
+  "name": "ET2100 Final Exam",
+  "window_title": "ET2100 Grader",
+  "true_false_points": 2,
+  "multiple_choice_points": 2,
+  "multiple_choice_partial": 1,
+  "max_scores": {
+    "3.1": 3,
+    "3.2": 3,
+    "3.3": 3,
+    "4": 6,
+    "5.1": 3,
+    "5.2": 3,
+    "6": 10
+  }
+}
