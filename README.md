@@ -1,6 +1,6 @@
 # AI Exam Grader
 
-Photograph an exam and grade it with local Ollama vision or optional DeepSeek.
+Photograph an exam and grade it with local Ollama vision, or optional DeepSeek / ChatGPT.
 
 ## Setup
 
@@ -24,10 +24,10 @@ That writes `courses/et2100/questions.txt`. Grading reads that text file.
 
 A startup window asks for:
 
-- Backend: choose `ollama` or `deepseek` from the dropdown
+- Backend: choose `ollama`, `deepseek`, or `chatgpt` from the dropdown
 - Course: choose a folder from `courses`, such as `et2100`
 
-The default backend is Ollama in WSL, using `qwen3.8:27b` at `http://127.0.0.1:11434`. To use DeepSeek, set `DEEPSEEK_API_KEY` in `.env` and choose `deepseek` in the dropdown.
+The default backend is Ollama in WSL, using `qwen3.8:27b` at `http://127.0.0.1:11434`. For DeepSeek set `DEEPSEEK_API_KEY` in `.env`. For ChatGPT set `OPENAI_API_KEY` (optional `OPENAI_MODEL`, default `gpt-4.1`).
 
 Class-specific files live under `courses/<course>/`. For `et2100`, that includes `questions.txt`, `grading_rule.json`, `quick_check.json`, `exam.json`, `grade_prompt.txt`, `name_prompt.txt`, and `reference_solutions.txt`.
 
