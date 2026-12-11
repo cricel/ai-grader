@@ -349,6 +349,9 @@ class OllamaGrader(VisionGrader):
             "stream": False,
             "format": "json",
             "think": thinking,
+            "options": {
+                "num_ctx": int(os.environ.get("OLLAMA_NUM_CTX", "32768")),
+            },
         }
         encoded = json.dumps(body).encode("utf-8")
         for attempt in range(3):
@@ -363,6 +366,10 @@ class OllamaGrader(VisionGrader):
                     payload = json.loads(response.read().decode("utf-8"))
                 content = (payload.get("message") or {}).get("content") or ""
                 return parse_json_content(content)
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace").strip()
+                last_error = RuntimeError(f"HTTP {exc.code}: {detail or exc.reason}")
+                time.sleep(1.5 * (attempt + 1))
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 time.sleep(1.5 * (attempt + 1))
@@ -649,6 +656,7 @@ def grade_saved_student(
             load_exam_config(exam_dir),
         )
         save_report(folder, report, model_result)
+        (folder / "grade_error.txt").unlink(missing_ok=True)
         print(f"Finished {display}")
     except Exception as exc:  # noqa: BLE001
         (folder / "grade_error.txt").write_text(str(exc) + "\n", encoding="utf-8")
@@ -872,6 +880,7 @@ def capture_loop(args, grader: VisionGrader, exam_dir: Path, output_root: Path) 
                     save_page(student_folder, 1, frames[0])
                     status = f"Captured page 1."
                     print(f"Student {student_number:02d}: {student_name}")
+                    print(f"Saved pages to {student_folder}")
                 else:
                     frames.append(frame.copy())
                     if student_folder is not None:
